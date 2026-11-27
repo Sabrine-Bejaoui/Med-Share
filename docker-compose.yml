@@ -1,0 +1,197 @@
+# MedShare
+#   Infrastructure seule (développement local) :  docker compose up -d
+#   Application complète conteneurisée :          docker compose --profile app up -d --build
+#                                                  → http://localhost:8080
+
+name: medshare
+
+# ------------------------------------------------------------------ réglages communs aux microservices
+x-app-env: &app-env
+  CASSANDRA_HOSTS: cassandra
+  RABBITMQ_HOST: rabbitmq
+  AUTH_SERVICE_URL: http://auth-service:8000
+  MEDICATION_SERVICE_URL: http://medication-service:8000
+  EQUIPMENT_SERVICE_URL: http://equipment-service:8000
+  REQUEST_SERVICE_URL: http://request-service:8000
+  DJANGO_DEBUG: "False"
+
+x-app: &app
+  profiles: ["app"]
+  env_file: .env              # secrets (JWT_SECRET, INTERNAL_API_KEY...) ; "environment" a priorité
+  restart: unless-stopped
+  depends_on:
+    cassandra-init:
+      condition: service_completed_successfully
+    rabbitmq:
+      condition: service_healthy
+
+x-health: &health
+  interval: 10s
+  timeout: 5s
+  retries: 12
+  start_period: 20s
+
+services:
+  # ================================================================ infrastructure
+  cassandra:
+    image: cassandra:4.1
+    container_name: medshare-cassandra
+    ports:
+      - "9042:9042"
+    environment:
+      CASSANDRA_CLUSTER_NAME: ${CASSANDRA_CLUSTER_NAME:-MedShareCluster}
+      CASSANDRA_DC: ${CASSANDRA_DC:-datacenter1}
+      CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+      # Limite la mémoire (Cassandra prend sinon 1/4 de la RAM)
+      MAX_HEAP_SIZE: 1G
+      HEAP_NEWSIZE: 256M
+    volumes:
+      - cassandra_data:/var/lib/cassandra
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'DESCRIBE KEYSPACES' > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+
+  # Conteneur éphémère : crée les keyspaces puis s'arrête
+  cassandra-init:
+    image: cassandra:4.1
+    container_name: medshare-cassandra-init
+    depends_on:
+      cassandra:
+        condition: service_healthy
+    volumes:
+      - ./infra/cassandra/init:/init:ro
+    entrypoint: ["sh", "-c", "for f in /init/*.cql; do echo \"Exécution de $$f\"; cqlsh cassandra -f \"$$f\" || exit 1; done; echo 'Keyspaces MedShare prêts.'"]
+    restart: "no"
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: medshare-rabbitmq
+    ports:
+      - "5672:5672"     # AMQP (services)
+      - "15672:15672"   # Interface d'administration web
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-medshare}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-medshare_dev_password}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  # ================================================================ microservices (profil "app")
+  auth-service:
+    <<: *app
+    build: { context: ., dockerfile: docker/python.Dockerfile, args: { SERVICE: auth-service } }
+    image: medshare/auth-service
+    environment:
+      <<: *app-env
+      MEDSHARE_CREATE_ADMIN: "1"
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/auth/health/')"]
+
+  medication-service:
+    <<: *app
+    build: { context: ., dockerfile: docker/python.Dockerfile, args: { SERVICE: medication-service } }
+    image: medshare/medication-service
+    environment: *app-env
+    volumes:
+      - medication_media:/app/media
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/medications/health/')"]
+
+  equipment-service:
+    <<: *app
+    build: { context: ., dockerfile: docker/python.Dockerfile, args: { SERVICE: equipment-service } }
+    image: medshare/equipment-service
+    environment: *app-env
+    volumes:
+      - equipment_media:/app/media
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/equipment/health/')"]
+
+  request-service:
+    <<: *app
+    build: { context: ., dockerfile: docker/python.Dockerfile, args: { SERVICE: request-service } }
+    image: medshare/request-service
+    environment: *app-env
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/requests/health/')"]
+
+  audit-service:
+    <<: *app
+    build: { context: ., dockerfile: docker/python.Dockerfile, args: { SERVICE: audit-service } }
+    image: medshare/audit-service
+    environment: *app-env
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/history/health/')"]
+
+  # Consommateur RabbitMQ → historique (même image que audit-service)
+  audit-consumer:
+    <<: *app
+    build: { context: ., dockerfile: docker/python.Dockerfile, args: { SERVICE: audit-service } }
+    image: medshare/audit-service
+    depends_on:
+      audit-service:
+        condition: service_healthy   # les tables sont créées par audit-service
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      <<: *app-env
+      SKIP_INIT: "1"
+    command: ["python", "manage.py", "consume_events"]
+
+  notification-service:
+    <<: *app
+    build: { context: ., dockerfile: docker/python.Dockerfile, args: { SERVICE: notification-service } }
+    image: medshare/notification-service
+    environment: *app-env
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/notifications/health/')"]
+
+  # Consommateur RabbitMQ → notifications (même image que notification-service)
+  notification-consumer:
+    <<: *app
+    build: { context: ., dockerfile: docker/python.Dockerfile, args: { SERVICE: notification-service } }
+    image: medshare/notification-service
+    depends_on:
+      notification-service:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      <<: *app-env
+      SKIP_INIT: "1"
+    command: ["python", "manage.py", "consume_events"]
+
+  # Passerelle Nginx + frontend React compilé
+  gateway:
+    profiles: ["app"]
+    build: { context: ., dockerfile: docker/frontend.Dockerfile }
+    image: medshare/gateway
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    depends_on:
+      auth-service: { condition: service_healthy }
+      medication-service: { condition: service_healthy }
+      equipment-service: { condition: service_healthy }
+      request-service: { condition: service_healthy }
+      audit-service: { condition: service_healthy }
+      notification-service: { condition: service_healthy }
+
+volumes:
+  cassandra_data:
+  rabbitmq_data:
+  medication_media:
+  equipment_media:

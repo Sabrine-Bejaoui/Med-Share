@@ -1,0 +1,4 @@
+# Dépendances de medication-service.
+-e ../../shared
+# Vérification et ré-encodage des photos (suppression des métadonnées EXIF/GPS)
+Pillow>=10.4,<13

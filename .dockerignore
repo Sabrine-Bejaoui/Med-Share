@@ -1,0 +1,12 @@
+# Ne jamais envoyer de secrets ni d'artefacts locaux dans les images
+.env
+.git
+.venv
+**/__pycache__
+**/*.pyc
+**/media
+logs
+frontend/node_modules
+frontend/dist
+docs
+scripts

@@ -1,0 +1,4 @@
+# Dépendances de auth-service.
+# Le paquet commun (Django, DRF, cassandra-driver, PyJWT, pika...) s'installe avec :
+#   pip install -e ../../shared
+-e ../../shared
